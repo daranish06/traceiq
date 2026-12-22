@@ -100,7 +100,7 @@ def difference_mask(golden: np.ndarray, test: np.ndarray, H: np.ndarray, tol_px:
     return mask
 
 
-DEFAULTS = {"tol": 1, "top": 20, "thresh": 25, "region_thresh": 40}   # replaced by vision/tune_golden.py -> models/golden_params.json
+DEFAULTS = {"tol": 0, "top": 5, "thresh": 21.6, "region_thresh": 30}  # tuned on PKU train/valid boards; vision/tune_golden.py and eval_teach.py --tune write models/golden_params.json
 
 
 def prepare(golden: np.ndarray, test: np.ndarray, H: np.ndarray):
