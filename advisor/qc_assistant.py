@@ -250,6 +250,9 @@ def ask(question: str, rows: list[dict], backend: str = "template", cfg: dict | 
         said = clean(A.LAST_RAW["stdout"])
     except Exception as e:  # noqa: BLE001  never lose the answer because of the LLM
         return ans, f"Llama error: {e}"
+    if not said:
+        err = (A.LAST_RAW["stderr"].strip().splitlines() or ["no output"])[-1]
+        return ans, f"Llama did not run: {err}"
     ok, why = check(said, ans.text)
     if ok:
         ans.text, ans.wording = said, "llama"
@@ -271,7 +274,7 @@ def main():
     print(ans.text)
     print(f"[{ans.kind}; wording: {ans.wording}; {why}]")
     if a.backend != "template" and ans.wording == "code" and ans.kind in ("summary", "top"):
-        print("[Llama said:]", clean(A.LAST_RAW["stdout"]) or A.LAST_RAW["stderr"][-300:])
+        print("[Llama said:]", clean(A.LAST_RAW["stdout"]) or "nothing")
 
 
 if __name__ == "__main__":

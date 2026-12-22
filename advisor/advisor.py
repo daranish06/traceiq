@@ -244,7 +244,7 @@ def run_llama_main(prompt: str, cfg: dict) -> str:
 
 
 def run_native(prompt: str, cfg: dict) -> str:
-    cmd = ["python", "-m", "examples.models.llama.runner.native", "--model", "llama3_2",
+    cmd = [sys.executable, "-m", "examples.models.llama.runner.native", "--model", "llama3_2",
            "--pte", cfg["pte"], "--params", cfg["params"], "--tokenizer", cfg["tokenizer"],
            "--kv_cache", "--temperature", "0", "--max_len", str(max_len_for(prompt)), "--prompt", prompt]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=cfg.get("timeout", 300),
