@@ -179,7 +179,9 @@ def annotate(img: np.ndarray, insp: A.Inspection) -> np.ndarray:
         cv2.rectangle(out, (x1 - pad, y1 - pad), (x2 + pad, y2 + pad), col, 2 * th)
         if id(d) not in labelled:
             continue
-        label = f"{A.KNOWLEDGE[d.defect_class]['label']} {d.confidence:.2f}"
+        label = A.KNOWLEDGE[d.defect_class]["label"]
+        if d.defect_class != "unknown_change":  # found by comparison, so it has no model confidence
+            label += f" {d.confidence:.2f}"
         (tw, tht), base = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5 * th, th)
         lh = tht + base + 2
         lx = int(min(max(0, x1 - pad), W - tw - 2))          # keep label inside the image
@@ -202,7 +204,7 @@ def annotate(img: np.ndarray, insp: A.Inspection) -> np.ndarray:
 
 
 def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str, annotated: str,
-                stage: int | None = None):
+                stage: int | None = None, design: str | None = None):
     row = {"timestamp": insp.timestamp, "board_id": insp.board_id, "verdict": insp.verdict,
            "n_defects": len(insp.defects),
            "defects": "; ".join(A.defect_summary(insp)), "log_line": insp.log_line,
@@ -221,7 +223,7 @@ def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str
         if torn:  # last line was cut off (power loss): do not glue this record onto it
             f.write("\n")
         f.write(json.dumps({**asdict(insp), "defects": [asdict(d) for d in insp.defects],
-                            "timing": timing, "image": image_path, "stage": stage}) + "\n")
+                            "timing": timing, "image": image_path, "stage": stage, "design": design}) + "\n")
 
 
 # ---------------------------------------------------------------- main

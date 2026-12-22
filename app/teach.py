@@ -41,14 +41,23 @@ def learn(name: str, photos: list[np.ndarray]) -> dict:
                 g, t, valid = G.prepare(im, golden, al.H)
                 noise = cv2.max(noise, G.difference_map(g, t, valid))
         noise = cv2.dilate(noise, np.ones((7, 7), np.uint8))
+    ignored = round(100 * float((noise >= load_params()["region_thresh"]).mean()), 1)
     d = BOARDS / name
     d.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(d / "golden.png"), golden)
     cv2.imwrite(str(d / "noise.png"), noise)
-    meta = {"name": name, "photos_given": len(photos), "photos_used": used,
+    meta = {"name": name, "photos_given": len(photos), "photos_used": used, "ignored_pct": ignored,
             "learned": time.strftime("%Y-%m-%d %H:%M")}
     (d / "meta.json").write_text(json.dumps(meta, indent=2))
     return meta
+
+
+def taught() -> list[str]:
+    return sorted(f.parent.name for f in BOARDS.glob("*/meta.json"))
+
+
+def _touch(a, b, pad=6):
+    return a[0] - pad < b[2] and b[0] < a[2] + pad and a[1] - pad < b[3] and b[1] < a[3] + pad
 
 
 class TaughtBoard:
@@ -59,6 +68,23 @@ class TaughtBoard:
         if self.golden is None or self.noise is None:
             raise FileNotFoundError(f"board '{name}' has not been taught yet")
         self.params = load_params()
+
+    def check(self, img: np.ndarray, dets):
+        """Combine YOLO detections with the good-board comparison.
+        -> (detections, info). Detections on unchanged places are removed; changed places that YOLO did
+        not report are added as 'unknown_change'. If the photo cannot be lined up with this design, YOLO's
+        detections are returned untouched and info["compared"] is False."""
+        al = G.align(self.golden, img)
+        if not al.ok:
+            return dets, {"compared": False, "removed": 0, "added": 0}
+        g, t, valid = G.prepare(self.golden, img, al.H)
+        p = self.params
+        kept = [d for d in dets if G.box_score(g, t, valid, d[2], p["tol"], p["top"]) >= p["thresh"]]
+        noise = cv2.warpPerspective(self.noise, al.H, (img.shape[1], img.shape[0]))
+        diff = cv2.subtract(G.difference_map(g, t, valid), noise)
+        new = [("unknown_change", 0.0, [float(v) for v in b]) for _, b in G.changed_boxes(diff, p["region_thresh"])
+               if not any(_touch(b, d[2]) for d in kept)]
+        return kept + new, {"compared": True, "removed": len(dets) - len(kept), "added": len(new)}
 
     def changes(self, img: np.ndarray):
         """-> ([(score, box)], alignment), or (None, alignment) when the photo does not match this design."""
@@ -93,7 +119,7 @@ def main():
     if a.cmd == "learn":
         m = learn(a.name, [read(p) for p in a.photos])
         print(f"learned '{a.name}' from {m['photos_used']} of {m['photos_given']} photos "
-              f"in {time.perf_counter() - t0:.1f} s")
+              f"in {time.perf_counter() - t0:.1f} s; {m['ignored_pct']}% of the photo normally varies and is ignored")
         return
     img = read(a.photo)
     boxes, al = TaughtBoard(a.name).changes(img)

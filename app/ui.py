@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "advisor"))
 sys.path.insert(0, str(ROOT / "app"))
 import advisor as A  # noqa: E402
 import qc_assistant as QC  # noqa: E402
+import teach as T  # noqa: E402
 from inspect_board import STAGES, Detector, annotate, append_logs, stage_paths  # noqa: E402
 
 VERDICT_CSS = {"PASS": "#1a7f37", "REVIEW": "#b26b00", "FAIL": "#c62828"}
@@ -169,9 +170,39 @@ def build_app(a):
     def banner(insp: A.Inspection, extra: str = "") -> str:
         return (f"<div style='background:{VERDICT_CSS[insp.verdict]};color:white;padding:14px 18px;"
                 f"border-radius:10px;font-size:28px;font-weight:700'>{insp.board_id} &nbsp; {insp.verdict}"
-                f"<span style='font-size:16px;font-weight:400'> &nbsp; {len(insp.defects)} defect(s){extra}</span></div>")
+                f"<span style='font-size:16px;font-weight:400;color:white'> &nbsp; {len(insp.defects)} defect(s){extra}</span></div>")
 
-    def inspect(image_rgb, source, stage_name):
+    NO_DESIGN = "None (detector only)"
+    taught: dict[str, T.TaughtBoard] = {}
+
+    def add_good_photo(shots):
+        bgr = camera.capture_bgr()
+        if bgr is None:
+            raise gr.Error("No camera found. Upload photos of good boards instead.")
+        shots = (shots or []) + [bgr]
+        return shots, f"{len(shots)} camera photo(s) ready. Move the board a little, then add the next one."
+
+    def teach(name, files, shots):
+        photos = [im for im in (cv2.imread(str(f)) for f in files or []) if im is not None] + (shots or [])
+        if not photos:
+            raise gr.Error("Add at least one photo of a good board.")
+        t0 = time.perf_counter()
+        try:
+            m = T.learn((name or "").strip(), photos)
+        except ValueError as e:
+            raise gr.Error(str(e))
+        taught.pop(m["name"], None)  # reload the new version
+        msg = f"**Learned '{m['name']}'** from {m['photos_used']} photo(s) in {time.perf_counter() - t0:.1f} s."
+        if m["photos_used"] < m["photos_given"]:
+            msg += f" {m['photos_given'] - m['photos_used']} photo(s) did not match the first one and were not used."
+        if m["photos_used"] < 3:
+            msg += " Use 3 to 5 photos to reduce false marks from solder shine."
+        if m["ignored_pct"] > 5:
+            msg += (f" Warning: {m['ignored_pct']}% of the photo changes between your good boards and will not be "
+                    "checked. Keep the light and position steady and teach again.")
+        return msg, gr.Dropdown(choices=[NO_DESIGN] + T.taught(), value=m["name"]), [], None
+
+    def inspect(image_rgb, source, stage_name, design):
         stage = stage_names[stage_name]
         det = detector(stage)
         if source == "Camera":
@@ -185,28 +216,40 @@ def build_app(a):
         H, W = bgr.shape[:2]
         t0 = time.perf_counter()
         dets, timing = det(bgr)
+        design = None if design in (None, "", NO_DESIGN) else design
+        note, extra = "", ""
+        if design:
+            if design not in taught:
+                taught[design] = T.TaughtBoard(design)
+            dets, info = taught[design].check(bgr, dets)
+            if info["compared"]:
+                note = (f" · Compared with '{design}': {info['removed']} false alarm(s) removed, "
+                        f"{info['added']} unknown change(s) added")
+            else:
+                extra = f" · NOT compared: photo does not match '{design}'"
         recs = [A.make_record(c, p, b, W, H, STAGES[stage]["area_frac"]) for c, p, b in dets if c in A.KNOWLEDGE]
         insp = A.Inspection(next_board_id(), time.strftime("%Y-%m-%dT%H:%M:%S"), A.verdict_for(recs), recs)
         timing["vision_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
         alert.show(insp.verdict)
         ann_rgb = cv2.cvtColor(annotate(bgr, insp), cv2.COLOR_BGR2RGB)
-        table = [[A.KNOWLEDGE[d.defect_class]["label"], d.severity, d.region, round(d.confidence, 2)]
+        table = [[A.KNOWLEDGE[d.defect_class]["label"], d.severity, d.region,
+                  "-" if d.defect_class == "unknown_change" else round(d.confidence, 2)]
                  for d in insp.defects]
-        timing_md = f"{STAGES[stage]['name']} · Vision: {timing['vision_ms']} ms ({timing['tiles']} tile(s))"
+        timing_md = f"{STAGES[stage]['name']} · Vision: {timing['vision_ms']} ms ({timing['tiles']} tile(s)){note}"
         # 1) show detection immediately
-        yield (ann_rgb, banner(insp), table, "_Generating advice..._" if insp.defects else "No defects found.",
+        yield (ann_rgb, banner(insp, extra), table, "_Generating advice..._" if insp.defects else "No defects found.",
                timing_md, stats_md(), None)
         # 2) advice (Llama or template), then log
         A.advise(insp, a.backend, cfg)
         timing["advisor_ms"] = round(insp.advisor_seconds * 1e3, 1)
         ann_path = out_dir / "annotated" / f"{insp.board_id}.jpg"
         cv2.imwrite(str(ann_path), annotate(bgr, insp), [cv2.IMWRITE_JPEG_QUALITY, 90])
-        append_logs(insp, timing, out_dir, source, str(ann_path), stage)
+        append_logs(insp, timing, out_dir, source, str(ann_path), stage, design)
         advice_md = insp.advice.replace("\n", "  \n") + f"\n\n`LOG: {insp.log_line}`"
         if not insp.guard_passed:
             advice_md += "\n\n_(LLM answer failed the safety check; template advice shown)_"
         timing_md += f" · Advice: {insp.advisor_seconds:.1f} s ({insp.advisor_backend})"
-        yield ann_rgb, banner(insp), table, advice_md, timing_md, stats_md(), str(csv_path)
+        yield ann_rgb, banner(insp, extra), table, advice_md, timing_md, stats_md(), str(csv_path)
 
     jsonl_path = out_dir / "inspections.jsonl"
 
@@ -231,6 +274,7 @@ def build_app(a):
         with gr.Row():
             with gr.Column(scale=1):
                 stage_in = gr.Radio(list(stage_names), value=STAGES[1]["name"], label="Inspection stage")
+                design = gr.Dropdown([NO_DESIGN] + T.taught(), value=NO_DESIGN, label="Compare with taught board")
                 source = gr.Radio(["Upload image", "Camera"], value="Upload image", label="Input")
                 image = gr.Image(type="numpy", label="Board image (for upload)", height=280)
                 run = gr.Button("Inspect board", variant="primary", size="lg")
@@ -244,6 +288,22 @@ def build_app(a):
             defects = gr.Dataframe(headers=["Defect", "Severity", "Location", "Confidence"],
                                    label="Defects", wrap=True)
             advice = gr.Markdown(label="Operator advice")
+        with gr.Accordion("Teach a new board (no training needed)", open=False):
+            gr.Markdown("Add 3 to 5 photos of **good** boards of the same design, name it, then press Teach.")
+            shots = gr.State([])
+            with gr.Row():
+                files = gr.File(label="Photos of good boards", file_count="multiple", file_types=["image"], height=140)
+                with gr.Column():
+                    new_name = gr.Textbox(label="Board name (letters, digits, - and _)", placeholder="kit1")
+                    with gr.Row():
+                        shot_btn = gr.Button("Add camera photo")
+                        teach_btn = gr.Button("Teach", variant="primary")
+                    teach_msg = gr.Markdown()
+        # a page opened later must show boards taught, and warnings raised, since the app started
+        app.load(lambda: (gr.Dropdown(choices=[NO_DESIGN] + T.taught()), trend_html(), stats_md()), None,
+                 [design, warn, stats])
+        shot_btn.click(add_good_photo, shots, [shots, teach_msg])
+        teach_btn.click(teach, [new_name, files, shots], [teach_msg, design, shots, files])
         gr.Markdown("### Ask the QC assistant")
         with gr.Row():
             question = gr.Textbox(show_label=False, placeholder="What failed most today?", scale=4)
@@ -253,7 +313,7 @@ def build_app(a):
                                                        "Is anything getting worse?")]
         qa_out = gr.Markdown()
         run.click(network_status, None, net)
-        run.click(inspect, [image, source, stage_in], [result, verdict, defects, advice, timing, stats, log_file]
+        run.click(inspect, [image, source, stage_in, design], [result, verdict, defects, advice, timing, stats, log_file]
                   ).then(trend_html, None, warn)
         gr.on([ask_btn.click, question.submit], ask_qc, question, qa_out)
         for b in quick:

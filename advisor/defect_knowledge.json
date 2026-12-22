@@ -284,5 +284,17 @@
       "Rework joints that do not wet properly",
       "Check storage conditions, shelf life and cleaning after soldering"
     ]
+  },
+  "unknown_change": {
+    "label": "Unknown change",
+    "severity": "minor",
+    "what": "This place looks different from the good board, but it matches no known defect type.",
+    "causes": [
+      "Damage or a wrong part that the detector was not trained on, or a harmless change such as dirt, glare or marking"
+    ],
+    "actions": [
+      "Look at the marked place and compare it with a good board",
+      "If it is harmless and normal, teach the board again with a photo that shows it"
+    ]
   }
 }

@@ -66,6 +66,8 @@ def make_record(cls: str, conf: float, xyxy, img_w: int, img_h: int,
     None disables it (Stage 2 close-up photos, where every defect fills a large part of the image)."""
     x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
     area = max(0, x2 - x1) * max(0, y2 - y1)
+    if cls == "unknown_change":  # always REVIEW: a person decides, however large the area is
+        area_frac = None
     base = SEVERITY_RANK[KNOWLEDGE[cls]["severity"]]
     if area_frac is not None and area > area_frac * img_w * img_h:
         base = min(3, base + 1)
@@ -129,8 +131,9 @@ MAX_PROMPT_TYPES = 3  # keep the prompt under the exported 512-token prefill lim
 
 
 def prompt_kinds(insp: Inspection) -> list[str]:
-    """Defect types given to Llama: the most severe (then most frequent) first, at most MAX_PROMPT_TYPES."""
-    kinds = list(dict.fromkeys(d.defect_class for d in insp.defects))
+    """Defect types given to Llama: the most severe (then most frequent) first, at most MAX_PROMPT_TYPES.
+    'unknown_change' is left out: nobody knows what it is, so Llama must not explain it."""
+    kinds = list(dict.fromkeys(d.defect_class for d in insp.defects if d.defect_class != "unknown_change"))
     def rank(k):
         ds = [d for d in insp.defects if d.defect_class == k]
         return (max(SEVERITY_RANK[d.severity] for d in ds), len(ds))
@@ -407,7 +410,7 @@ def _shared(a: str, b: str, text: str) -> bool:
 
 def advise(insp: Inspection, backend: str = "template", cfg: dict | None = None) -> Inspection:
     t0 = time.perf_counter()
-    if backend == "template" or not insp.defects:
+    if backend == "template" or not prompt_kinds(insp):
         text, ok = template_advice(insp), True
         used = "template"
     else:
@@ -427,6 +430,10 @@ def advise(insp: Inspection, backend: str = "template", cfg: dict | None = None)
         if not ok:
             text = template_advice(insp) + f"\n(note: LLM advice rejected by guard: {why})"
             used = f"{backend}->template"
+    if prompt_kinds(insp) and used != "template" and used == backend:
+        extra = [l for l in defect_summary(insp) if l.startswith(KNOWLEDGE["unknown_change"]["label"])]
+        if extra:  # added by code, after Llama's checked answer
+            text += f"\nAlso: {extra[0]}. {KNOWLEDGE['unknown_change']['actions'][0]}."
     insp.advice, insp.guard_passed, insp.advisor_backend = text, ok, used
     insp.advisor_seconds = round(time.perf_counter() - t0, 2)
     insp.log_line = log_line_for(insp)
