@@ -93,6 +93,18 @@ def nms(boxes: np.ndarray, scores: np.ndarray, iou: float, contain: float = 0.6)
     return keep
 
 
+def one_type_per_place(dets, iou: float = 0.5, gap: float = 0.2):
+    """The detector sometimes names one defect twice, e.g. 'mouse bite 0.75' and 'open circuit 0.33' in the
+    same place. Drop a weaker name when a different type overlaps it (IoU) and is more confident by `gap`.
+    Close calls are both kept, so the more serious one still decides the verdict."""
+    def overlap(a, b):
+        i = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
+        return i / u if u > 0 else 0.0
+    return [d for d in dets if not any(o[0] != d[0] and o[1] >= d[1] + gap and overlap(o[2], d[2]) >= iou
+                                       for o in dets)]
+
+
 class Detector:
     def __init__(self, model_path: str, conf: float = 0.25, tile: int = 640, overlap: float = 0.2,
                  iou: float = 0.5, batch: int = 8, class_thresholds: dict | None = None,

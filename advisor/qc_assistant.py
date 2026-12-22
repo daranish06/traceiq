@@ -175,15 +175,23 @@ def answer(question: str, rows: list[dict], now: datetime | None = None) -> Answ
 # ---------------------------------------------------------------- Llama wording + check
 SYSTEM = ("You are a quality control assistant on a circuit board line. Answer the operator in one or two short "
           "sentences using only the facts given. Copy every number exactly. Do not add anything else.")
-EX = ("Question: How did we do yesterday?\nFacts: 40 boards inspected yesterday: 31 PASS, 5 REVIEW, 4 FAIL. Pass rate 78%.",
-      "Yesterday 40 boards were inspected and 31 passed, a pass rate of 78%. 5 need review and 4 failed.")
+# one example per kind of question: a 1B model copies the shape of its example closely
+EXAMPLES = {
+    "summary": ("Question: How did we do yesterday?\nFacts: 40 boards inspected yesterday: 31 PASS, 5 REVIEW, 4 FAIL. "
+                "Pass rate 78%.",
+                "Of 40 boards inspected yesterday, 31 passed, 5 need review and 4 failed."),
+    "top": ("Question: What went wrong most this week?\nFacts: Hole breakout was the most common defect in the last 7 "
+            "days, on 9 of 40 boards. Next: spur on 4.",
+            "Hole breakout was the biggest problem in the last 7 days, on 9 of 40 boards. Spur came next, on 4 boards."),
+}
 
 
-def build_prompt(question: str, facts: str) -> str:
+def build_prompt(question: str, facts: str, kind: str = "summary") -> str:
+    ex = EXAMPLES[kind]
     def turn(role, text):
         return f"<|start_header_id|>{role}<|end_header_id|>\n\n{text}<|eot_id|>"
     q = re.sub(r"<\|.*?\|>", " ", question)[:200]  # the question is untrusted text: strip control tokens
-    return ("<|begin_of_text|>" + turn("system", SYSTEM) + turn("user", EX[0]) + turn("assistant", EX[1])
+    return ("<|begin_of_text|>" + turn("system", SYSTEM) + turn("user", ex[0]) + turn("assistant", ex[1])
             + turn("user", f"Question: {q}\nFacts: {facts}") + "<|start_header_id|>assistant<|end_header_id|>\n\n")
 
 
@@ -192,7 +200,13 @@ def clean(raw: str) -> str:
     if "assistant<|end_header_id|>" in text:
         text = text.rsplit("assistant<|end_header_id|>", 1)[1]
     text = re.split(r"<\|eot_id\|>|<\||Prefill time|PyTorchObserver|Response: \[", text.strip())[0]
-    return " ".join(text.split())
+    sents = re.split(r"(?<=[.!?])\s+", " ".join(text.split()))
+    keep = []
+    for x in sents[:2]:  # small models start to loop after the answer
+        if x in keep or not re.search(r"[.!?]$", x):
+            break
+        keep.append(x)
+    return " ".join(keep)
 
 
 _NUMWORDS = {w: str(i) for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
@@ -204,36 +218,51 @@ def _numbers(s: str) -> set[str]:
                                                     if w in _NUMWORDS and w != "one"}
 
 
+# what a count can refer to, and the word in the facts that carries the true value
+_COUNTS = {"PASS": r"\bpass(?:ed|es|ing)?\b(?! rate)", "REVIEW": r"\breview\w*", "FAIL": r"\bfail\w*",
+           "inspected": r"\b(?:inspected|checked|tested)\b"}
+
+
 def check(text: str, facts: str) -> tuple[bool, str]:
-    """Accept Llama's wording only if it neither adds nor drops anything important."""
+    """Accept Llama's sentence only if everything it states is in the facts. It may leave facts out, because
+    the full log line is always shown below it."""
     low, flow = text.lower(), facts.lower()
-    if not 10 <= len(text) <= 400:
+    if not 8 <= len(text) <= 400:
         return False, "length"
-    if not re.search(r"[.!?]$", text):
-        return False, "cut off"
-    if _numbers(text) != _numbers(facts):
-        return False, f"numbers differ: {sorted(_numbers(text) ^ _numbers(facts))}"
-    if set(re.findall(r"\bB-\d+", text)) != set(re.findall(r"\bB-\d+", facts)):
-        return False, "board ids differ"
+    said, true = _numbers(text), _numbers(facts)
+    if not said:
+        return False, "no number"
+    if said - true:
+        return False, f"number not in the log: {', '.join(sorted(said - true))}"
+    if not set(re.findall(r"\bB-\d+", text)) <= set(re.findall(r"\bB-\d+", facts)):
+        return False, "board not in the facts"
+    if re.search(r"\b(not|no|never|none|all|every|only|most of|half)\b|n't\b", re.sub(r"\bno\. ", "", low)):
+        return False, "claims more than the counts"
+    for w in ("yesterday", "today", "hour", "week", "7 days", "month"):
+        if w in low and w not in flow:
+            return False, f"wrong period: {w}"
     for lab in LABEL.values():
-        if (lab.lower() in low) != (lab.lower() in flow):
-            return False, f"defect differs: {lab}"
+        if lab.lower() in low and lab.lower() not in flow:
+            return False, f"defect not in the facts: {lab}"
     labs = sorted((l.lower() for l in LABEL.values() if l.lower() in flow), key=len, reverse=True)
-    if labs:  # numbers must stay with their defect: same defects and numbers in the same order
+    if labs:  # which defect goes with which number: both must appear in the same order as in the facts
         rx = re.compile("|".join(map(re.escape, labs)) + r"|\d+")
-        if rx.findall(low) != rx.findall(flow):
-            return False, "defects and numbers are not in the same order"
-    # each verdict word must keep the number it had ("31 PASS" may not become "31 failed")
-    for word, stem in (("PASS", r"pass"), ("REVIEW", r"review"), ("FAIL", r"fail")):
-        want = re.search(rf"(\d+) {word}\b", facts)
-        if want:
-            near = re.search(rf"(\d+)(?!\d*%)\D{{0,25}}?\b{stem}", low)
-            if not near or near.group(1) != want.group(1):
-                return False, f"{word} count unclear"
-    if re.search(r"\b(not|no|never|none)\b", flow) and not re.search(r"\b(not|no|never|none|n't)\b", low):
-        return False, "lost a negation"
-    if not re.search(r"\b(not|no|never|none)\b", flow) and re.search(r"\b(not|no|never|none)\b", low):
-        return False, "added a negation"
+        got, want = rx.findall(low), rx.findall(flow)
+        if len(got) < 3 or got != want[:len(got)]:
+            return False, "defects and numbers do not match"
+        if re.search(r"\bfail|\bpass", low):
+            return False, "mixes defects with pass/fail"
+        return True, "ok"
+    for word, rx in _COUNTS.items():  # the number just before "passed", "failed", ... must be the logged one
+        for m in re.finditer(rx, low):
+            before = re.split(r"[.!?;]\s", low[:m.start()])[-1]
+            nums = re.findall(r"(?<![\d.])(\d+)(?![\d.]*%)", before)
+            want = re.search(rf"(\d+) (?:boards? )?{word}\b", facts)
+            if not nums or not want or nums[-1] != want.group(1):
+                return False, f"{word} count does not match"
+    for m in re.finditer(r"(\d+)%", low):  # the only percentage in the facts is the pass rate
+        if not re.search(r"\bpass", low[max(0, m.start() - 30):m.end() + 15]) or re.search(r"\bfail", low[m.end():m.end() + 15]):
+            return False, "percentage is not about passing"
     return True, "ok"
 
 
@@ -246,7 +275,7 @@ def ask(question: str, rows: list[dict], backend: str = "template", cfg: dict | 
         return ans, "code answer"
     try:
         {"llama_main": A.run_llama_main, "native": A.run_native, "inproc": A.run_inproc}[backend](
-            build_prompt(question, ans.text), cfg or {})
+            build_prompt(question, ans.text, ans.kind), cfg or {})
         said = clean(A.LAST_RAW["stdout"])
     except Exception as e:  # noqa: BLE001  never lose the answer because of the LLM
         return ans, f"Llama error: {e}"
@@ -255,7 +284,7 @@ def ask(question: str, rows: list[dict], backend: str = "template", cfg: dict | 
         return ans, f"Llama did not run: {err}"
     ok, why = check(said, ans.text)
     if ok:
-        ans.text, ans.wording = said, "llama"
+        ans.text, ans.wording = f"{said}\nFrom the log: {ans.text}", "llama"
     return ans, why
 
 

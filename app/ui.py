@@ -274,8 +274,8 @@ def build_app(a):
         if not (question or "").strip():
             return QC.HELP
         ans, _ = QC.ask(question, QC.load_log(jsonl_path), a.backend, cfg)
-        note = "worded by Llama, numbers checked" if ans.wording == "llama" else "straight from the log"
-        return f"{ans.text}\n\n_({note})_"
+        note = "first line worded by Llama and checked against the log" if ans.wording == "llama" else "straight from the log"
+        return ans.text.replace("\n", "\n\n") + f"\n\n_({note})_"
 
     with gr.Blocks(title="TraceIQ") as app:
         gr.Markdown("## TraceIQ: PCB defect inspection &nbsp;·&nbsp; on-device AI (YOLO + Llama 3.2 1B / ExecuTorch)")

@@ -22,7 +22,7 @@ import cv2
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "app"))
 sys.path.insert(0, str(ROOT / "vision"))
-from inspect_board import STAGES, Detector, label_path, list_images, stage_paths  # noqa: E402
+from inspect_board import STAGES, Detector, label_path, list_images, one_type_per_place, stage_paths  # noqa: E402
 from eval_boards import iou  # noqa: E402
 import golden as G  # noqa: E402
 
@@ -108,7 +108,7 @@ def main():
         templates = build_templates(all_imgs, a.build_n, out_dir)
     checks = {}
 
-    base, gold = [Counter(), Counter(), Counter()], [Counter(), Counter(), Counter()]
+    base, gold, one = ([Counter(), Counter(), Counter()] for _ in range(3))
     why = Counter()
     n = skipped = align_fail = saved = 0
     times = []
@@ -125,7 +125,7 @@ def main():
         kept, dropped, al = checks[board](img, dets)
         times.append((time.perf_counter() - t0) * 1e3)
         align_fail += not al.ok
-        for acc, d in ((base, dets), (gold, kept)):
+        for acc, d in ((base, dets), (gold, kept), (one, one_type_per_place(kept))):
             for k, c in zip(range(3), score(d, gts, a.iou)):
                 acc[k].update(c)
         for name, _, box in kept:  # why does each kept false alarm survive?
@@ -144,16 +144,16 @@ def main():
                     cv2.rectangle(vis, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), col, 2)
             cv2.imwrite(str(out_dir / f"MARKED_{ip.name}"), vis); saved += 1
 
-    sb, sg = summary(*base, n), summary(*gold, n)
+    sb, sg, so = summary(*base, n), summary(*gold, n), summary(*one, n)
     print(f"\n{n} boards ({skipped} without template, {align_fail} alignment failures -> filter skipped)")
-    print(f"{'':24s}{'detector':>12s}{'+ golden':>12s}")
+    print(f"{'':24s}{'detector':>12s}{'+ golden':>12s}{'+ one type':>12s}")
     for k in sb:
-        print(f"{k:24s}{sb[k]:>12}{sg[k]:>12}")
+        print(f"{k:24s}{sb[k]:>12}{sg[k]:>12}{so[k]:>12}")
     print(f"golden check time       {sum(times) / max(1, len(times)):.0f} ms/board (laptop)")
     print("per class false alarms  ", dict(base[1]), "->", dict(gold[1]))
-    print("per class missed        ", dict(base[2]), "->", dict(gold[2]))
+    print("per class missed        ", dict(base[2]), "->", dict(gold[2]), "->", dict(one[2]))
     print("kept alarms that match no label:", dict(why), "(any others are second boxes on a found defect)")
-    res = {"boards": n, "alignment_failures": align_fail, "detector": sb, "detector_plus_golden": sg,
+    res = {"boards": n, "alignment_failures": align_fail, "detector": sb, "detector_plus_golden": sg, "plus_one_type_per_place": so,
            "golden_ms": round(sum(times) / max(1, len(times)), 1)}
     (ROOT / "bench" / "golden_eval.json").write_text(json.dumps(res, indent=2))
     print("wrote bench/golden_eval.json; examples in bench/golden_examples (blue = truth, green = kept, grey = dropped)")
