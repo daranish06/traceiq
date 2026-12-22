@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "app"))
 import advisor as A  # noqa: E402
 import qc_assistant as QC  # noqa: E402
 import teach as T  # noqa: E402
-from inspect_board import STAGES, Detector, annotate, append_logs, stage_paths  # noqa: E402
+from inspect_board import STAGES, Detector, annotate, append_logs, one_type_per_place, stage_paths  # noqa: E402
 
 VERDICT_CSS = {"PASS": "#1a7f37", "REVIEW": "#b26b00", "FAIL": "#c62828"}
 
@@ -237,6 +237,8 @@ def build_app(a):
                         f"{info['added']} unknown change(s) added")
             else:
                 extra = f" · NOT compared: photo does not match '{design}'"
+        if stage == 1:  # measured on bare boards only (vision/eval_golden.py)
+            dets = one_type_per_place(dets)
         recs = [A.make_record(c, p, b, W, H, STAGES[stage]["area_frac"]) for c, p, b in dets if c in A.KNOWLEDGE]
         insp = A.Inspection(next_board_id(), time.strftime("%Y-%m-%dT%H:%M:%S"), A.verdict_for(recs), recs)
         timing["vision_ms"] = round((time.perf_counter() - t0) * 1e3, 1)

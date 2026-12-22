@@ -247,6 +247,8 @@ def inspect_one(img_path: Path, det: Detector, backend: str, cfg: dict, out_dir:
     H, W = img.shape[:2]
     t0 = time.perf_counter()
     dets, timing = det(img)
+    if stage == 1:  # measured on bare boards only (vision/eval_golden.py)
+        dets = one_type_per_place(dets)
     recs = [A.make_record(c, p, b, W, H, area_frac) for c, p, b in dets if c in A.KNOWLEDGE]
     insp = A.Inspection(board_id, time.strftime("%Y-%m-%dT%H:%M:%S"), A.verdict_for(recs), recs)
     timing["vision_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
