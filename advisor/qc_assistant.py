@@ -136,8 +136,9 @@ def answer(question: str, rows: list[dict], now: datetime | None = None) -> Answ
         ts = [t for t in trends(rows) if not kind or t["kind"] == kind]
         if ts:
             return Answer(" ".join(trend_text(t) for t in ts[:2]), "trend")
-        if len(rows) < 20:
-            return Answer(f"Not enough boards to judge a trend yet: {len(rows)} inspected, 20 needed.", "trend")
+        same = sum(r.get("stage") == rows[-1].get("stage") for r in rows) if rows else 0
+        if same < 20:
+            return Answer(f"Not enough boards of this stage to judge a trend yet: {same} inspected, 20 needed.", "trend")
         return Answer((f"{LABEL[kind]} is" if kind else "No defect type is") + (" not" if kind else "")
                       + " clearly rising in the last 10 boards.", "trend")
     if not sel:
