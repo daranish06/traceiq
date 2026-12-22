@@ -201,7 +201,8 @@ def annotate(img: np.ndarray, insp: A.Inspection) -> np.ndarray:
     return out
 
 
-def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str, annotated: str):
+def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str, annotated: str,
+                stage: int | None = None):
     row = {"timestamp": insp.timestamp, "board_id": insp.board_id, "verdict": insp.verdict,
            "n_defects": len(insp.defects),
            "defects": "; ".join(A.defect_summary(insp)), "log_line": insp.log_line,
@@ -216,12 +217,12 @@ def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str
         w.writerow(row)
     with open(out_dir / "inspections.jsonl", "a") as f:
         f.write(json.dumps({**asdict(insp), "defects": [asdict(d) for d in insp.defects],
-                            "timing": timing, "image": image_path}) + "\n")
+                            "timing": timing, "image": image_path, "stage": stage}) + "\n")
 
 
 # ---------------------------------------------------------------- main
 def inspect_one(img_path: Path, det: Detector, backend: str, cfg: dict, out_dir: Path, board_id: str,
-                area_frac: float | None = 0.002):
+                area_frac: float | None = 0.002, stage: int | None = None):
     img = cv2.imread(str(img_path))
     if img is None:
         raise SystemExit(f"cannot read {img_path}")
@@ -235,7 +236,7 @@ def inspect_one(img_path: Path, det: Detector, backend: str, cfg: dict, out_dir:
     timing["advisor_ms"] = round(insp.advisor_seconds * 1e3, 1)
     ann_path = out_dir / "annotated" / f"{board_id}_{img_path.stem}.jpg"
     cv2.imwrite(str(ann_path), annotate(img, insp), [cv2.IMWRITE_JPEG_QUALITY, 90])
-    append_logs(insp, timing, out_dir, str(img_path), str(ann_path))
+    append_logs(insp, timing, out_dir, str(img_path), str(ann_path), stage)
     return insp, timing
 
 
@@ -277,7 +278,7 @@ def main():
     det(np.zeros((640, 640, 3), np.uint8))  # warm-up so the first board's timing is fair
     start_n = sum(1 for _ in open(out_dir / "inspections.csv")) - 1 if (out_dir / "inspections.csv").exists() else 0
     for n, p in enumerate(images, start=start_n + 1):
-        insp, t = inspect_one(p, det, a.backend, cfg, out_dir, f"B-{n:04d}", STAGES[a.stage]["area_frac"])
+        insp, t = inspect_one(p, det, a.backend, cfg, out_dir, f"B-{n:04d}", STAGES[a.stage]["area_frac"], a.stage)
         print(f"\n[{insp.board_id}] {p.name}  {insp.verdict}  | {t['tiles']} tiles, vision {t['vision_ms']} ms, "
               f"advisor {t['advisor_ms']} ms ({insp.advisor_backend})")
         print("  " + insp.advice.replace("\n", "\n  "))

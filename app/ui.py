@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "advisor"))
 sys.path.insert(0, str(ROOT / "app"))
 import advisor as A  # noqa: E402
+import qc_assistant as QC  # noqa: E402
 from inspect_board import STAGES, Detector, annotate, append_logs, stage_paths  # noqa: E402
 
 VERDICT_CSS = {"PASS": "#1a7f37", "REVIEW": "#b26b00", "FAIL": "#c62828"}
@@ -200,16 +201,33 @@ def build_app(a):
         timing["advisor_ms"] = round(insp.advisor_seconds * 1e3, 1)
         ann_path = out_dir / "annotated" / f"{insp.board_id}.jpg"
         cv2.imwrite(str(ann_path), annotate(bgr, insp), [cv2.IMWRITE_JPEG_QUALITY, 90])
-        append_logs(insp, timing, out_dir, source, str(ann_path))
+        append_logs(insp, timing, out_dir, source, str(ann_path), stage)
         advice_md = insp.advice.replace("\n", "  \n") + f"\n\n`LOG: {insp.log_line}`"
         if not insp.guard_passed:
             advice_md += "\n\n_(LLM answer failed the safety check; template advice shown)_"
         timing_md += f" · Advice: {insp.advisor_seconds:.1f} s ({insp.advisor_backend})"
         yield ann_rgb, banner(insp), table, advice_md, timing_md, stats_md(), str(csv_path)
 
+    jsonl_path = out_dir / "inspections.jsonl"
+
+    def trend_html() -> str:
+        ts = QC.trends(QC.load_log(jsonl_path))
+        if not ts:
+            return ""
+        return ("<div style='background:#fff4e5;color:#5f3a00;border-left:6px solid #b26b00;padding:10px 14px;"
+                "border-radius:6px'><b>Process warning:</b> " + "<br>".join(QC.trend_text(t) for t in ts[:2]) + "</div>")
+
+    def ask_qc(question):
+        if not (question or "").strip():
+            return QC.HELP
+        ans, _ = QC.ask(question, QC.load_log(jsonl_path), a.backend, cfg)
+        note = "worded by Llama, numbers checked" if ans.wording == "llama" else "straight from the log"
+        return f"{ans.text}\n\n_({note})_"
+
     with gr.Blocks(title="TraceIQ") as app:
         gr.Markdown("## TraceIQ: PCB defect inspection &nbsp;·&nbsp; on-device AI (YOLO + Llama 3.2 1B / ExecuTorch)")
         net = gr.Markdown(network_status())
+        warn = gr.HTML(trend_html())
         with gr.Row():
             with gr.Column(scale=1):
                 stage_in = gr.Radio(list(stage_names), value=STAGES[1]["name"], label="Inspection stage")
@@ -226,8 +244,20 @@ def build_app(a):
             defects = gr.Dataframe(headers=["Defect", "Severity", "Location", "Confidence"],
                                    label="Defects", wrap=True)
             advice = gr.Markdown(label="Operator advice")
+        gr.Markdown("### Ask the QC assistant")
+        with gr.Row():
+            question = gr.Textbox(show_label=False, placeholder="What failed most today?", scale=4)
+            ask_btn = gr.Button("Ask", scale=1)
+        with gr.Row():
+            quick = [gr.Button(t, size="sm") for t in ("What failed most today?", "How many boards passed today?",
+                                                       "Is anything getting worse?")]
+        qa_out = gr.Markdown()
         run.click(network_status, None, net)
-        run.click(inspect, [image, source, stage_in], [result, verdict, defects, advice, timing, stats, log_file])
+        run.click(inspect, [image, source, stage_in], [result, verdict, defects, advice, timing, stats, log_file]
+                  ).then(trend_html, None, warn)
+        gr.on([ask_btn.click, question.submit], ask_qc, question, qa_out)
+        for b in quick:
+            b.click(lambda t=b.value: (t, ask_qc(t)), None, [question, qa_out])
     return app
 
 
