@@ -100,7 +100,7 @@ def difference_mask(golden: np.ndarray, test: np.ndarray, H: np.ndarray, tol_px:
     return mask
 
 
-DEFAULTS = {"tol": 1, "top": 20, "thresh": 25}   # replaced by vision/tune_golden.py -> models/golden_params.json
+DEFAULTS = {"tol": 1, "top": 20, "thresh": 25, "region_thresh": 40}   # replaced by vision/tune_golden.py -> models/golden_params.json
 
 
 def prepare(golden: np.ndarray, test: np.ndarray, H: np.ndarray):
@@ -174,6 +174,57 @@ def build_golden(images: list[np.ndarray]) -> tuple[np.ndarray, int]:
     for y in range(0, h, 128):  # in strips, to keep memory low
         out[y:y + 128] = np.median(np.stack([s[y:y + 128] for s in stack]), axis=0).astype(np.uint8)
     return out, len(stack)
+
+
+def _subpixel(res: np.ndarray, x: int, y: int) -> tuple[float, float]:
+    """Refine the best-match position to a fraction of a pixel (parabola through its neighbours)."""
+    def fit(a, b, c):
+        den = a - 2 * b + c
+        return 0.0 if den <= 0 else float(np.clip(0.5 * (a - c) / den, -0.5, 0.5))
+    fx = fit(*map(float, res[y, x - 1:x + 2])) if 0 < x < res.shape[1] - 1 else 0.0
+    fy = fit(*map(float, res[y - 1:y + 2, x])) if 0 < y < res.shape[0] - 1 else 0.0
+    return x + fx, y + fy
+
+
+def difference_map(g, t, valid, cell: int = 64, search: int = 4, context: int = 16,
+                   edge_slack: float = 0.25) -> np.ndarray:
+    """Whole-board version of box_score: every cell is re-aligned to the golden by itself, then compared.
+    uint8 map in test coordinates, 0 where there is nothing to compare with."""
+    h, w = valid.shape
+    out = np.zeros((h, w), np.uint8)
+    ok = cv2.integral((valid > 0).astype(np.uint8))
+    for y in range(search, h - search, cell):
+        for x in range(search, w - search, cell):
+            ye, xe = min(y + cell, h - search), min(x + cell, w - search)
+            Y1, X1 = max(search, y - context), max(search, x - context)
+            Y2, X2 = min(h - search, ye + context), min(w - search, xe + context)
+            a, b, c, d = Y1 - search, Y2 + search, X1 - search, X2 + search
+            if ok[b, d] - ok[a, d] - ok[b, c] + ok[a, c] < (b - a) * (d - c):
+                continue
+            tp, gp = t[Y1:Y2, X1:X2], g[a:b, c:d]
+            res = cv2.matchTemplate(gp, tp, cv2.TM_SQDIFF)
+            fx, fy = _subpixel(res, *cv2.minMaxLoc(res)[2])
+            gp = cv2.warpAffine(gp, np.float32([[1, 0, -fx], [0, 1, -fy]]), (tp.shape[1], tp.shape[0]),
+                                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            e = cv2.absdiff(tp[y - Y1:ye - Y1, x - X1:xe - X1], gp[y - Y1:ye - Y1, x - X1:xe - X1])
+            out[y:ye, x:xe] = e.max(axis=2)
+    # edges never match perfectly (blur, resampling): forgive a share of the golden's own edge strength
+    edge = cv2.morphologyEx(g, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)).max(axis=2)
+    return cv2.subtract(out, cv2.convertScaleAbs(edge, alpha=edge_slack))
+
+
+def changed_boxes(diff: np.ndarray, limit: float, min_px: int = 5, join: int = 9):
+    """[(score, [x1, y1, x2, y2])] for every area with at least min_px pixels over the limit.
+    Pixels closer than about `join` px are treated as one area. Highest score first."""
+    hot = (diff >= limit).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(hot, np.ones((join, join), np.uint8)), 8)
+    out, r = [], join // 2
+    for i in range(1, n):
+        x, y, bw, bh = stats[i][:4]
+        v = diff[y:y + bh, x:x + bw][(lab[y:y + bh, x:x + bw] == i) & (hot[y:y + bh, x:x + bw] > 0)]
+        if v.size >= min_px:
+            out.append((float(np.partition(v, -min_px)[-min_px]), [int(x + r), int(y + r), int(x + bw - r), int(y + bh - r)]))
+    return sorted(out, reverse=True)
 
 
 class GoldenCheck:

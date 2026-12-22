@@ -23,3 +23,7 @@ __pycache__/
 *token*
 output/
 pi/camera.env
+
+# taught boards (local data)
+/boards/
+bench/golden_examples/

@@ -107,6 +107,7 @@ def main():
     checks = {}
 
     base, gold = [Counter(), Counter(), Counter()], [Counter(), Counter(), Counter()]
+    why = Counter()
     n = skipped = align_fail = saved = 0
     times = []
     for ip in all_imgs[: a.limit or None]:
@@ -125,6 +126,12 @@ def main():
         for acc, d in ((base, dets), (gold, kept)):
             for k, c in zip(range(3), score(d, gts, a.iou)):
                 acc[k].update(c)
+        for name, _, box in kept:  # why does each kept false alarm survive?
+            same = [b for g, b in gts if g == name and iou(box, b) >= a.iou]
+            near = [g for g, b in gts if iou(box, b) > 0.05]
+            if not same:
+                why["on a real defect, but wrong type" if near and name not in near else
+                    "on a real defect, box fits badly" if near else "no labelled defect there"] += 1
         n += 1
         if saved < a.save and dropped:
             vis = img.copy()
@@ -143,6 +150,7 @@ def main():
     print(f"golden check time       {sum(times) / max(1, len(times)):.0f} ms/board (laptop)")
     print("per class false alarms  ", dict(base[1]), "->", dict(gold[1]))
     print("per class missed        ", dict(base[2]), "->", dict(gold[2]))
+    print("kept alarms that match no label:", dict(why), "(any others are second boxes on a found defect)")
     res = {"boards": n, "alignment_failures": align_fail, "detector": sb, "detector_plus_golden": sg,
            "golden_ms": round(sum(times) / max(1, len(times)), 1)}
     (ROOT / "bench" / "golden_eval.json").write_text(json.dumps(res, indent=2))
