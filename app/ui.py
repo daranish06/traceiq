@@ -182,7 +182,7 @@ def build_app(a):
         shots = (shots or []) + [bgr]
         return shots, f"{len(shots)} camera photo(s) ready. Move the board a little, then add the next one."
 
-    def teach(name, files, shots):
+    def teach(name, files, shots, stage_name):
         photos = [im for im in (cv2.imread(str(f)) for f in files or []) if im is not None] + (shots or [])
         if not photos:
             raise gr.Error("Add at least one photo of a good board.")
@@ -200,7 +200,17 @@ def build_app(a):
         if m["ignored_pct"] > 5:
             msg += (f" Warning: {m['ignored_pct']}% of the photo changes between your good boards and will not be "
                     "checked. Keep the light and position steady and teach again.")
-        return msg, gr.Dropdown(choices=[NO_DESIGN] + T.taught(), value=m["name"]), [], None
+        # a defective or marked photo taught as "good" causes wrong marks on every later board: look for it now
+        golden = cv2.imread(str(T.BOARDS / m["name"] / "golden.png"))
+        found, _ = detector(stage_names[stage_name])(golden)
+        shown = golden.copy()
+        for _, _, b in found:
+            cv2.rectangle(shown, (int(b[0]) - 8, int(b[1]) - 8), (int(b[2]) + 8, int(b[3]) + 8), (0, 0, 255), 4)
+        if found:
+            msg += (f"\n\n**Check this board: the detector sees {len(found)} possible defect(s) on it (red boxes).** "
+                    "If they are real, or the photo has drawings on it, teach again with a good board.")
+        return (msg, gr.Dropdown(choices=[NO_DESIGN] + T.taught(), value=m["name"]), [], None,
+                cv2.cvtColor(shown, cv2.COLOR_BGR2RGB))
 
     def inspect(image_rgb, source, stage_name, design):
         stage = stage_names[stage_name]
@@ -299,11 +309,12 @@ def build_app(a):
                         shot_btn = gr.Button("Add camera photo")
                         teach_btn = gr.Button("Teach", variant="primary")
                     teach_msg = gr.Markdown()
+            learned_img = gr.Image(label="What TraceIQ learned as the good board", height=320, interactive=False)
         # a page opened later must show boards taught, and warnings raised, since the app started
         app.load(lambda: (gr.Dropdown(choices=[NO_DESIGN] + T.taught()), trend_html(), stats_md()), None,
                  [design, warn, stats])
         shot_btn.click(add_good_photo, shots, [shots, teach_msg])
-        teach_btn.click(teach, [new_name, files, shots], [teach_msg, design, shots, files])
+        teach_btn.click(teach, [new_name, files, shots, stage_in], [teach_msg, design, shots, files, learned_img])
         gr.Markdown("### Ask the QC assistant")
         with gr.Row():
             question = gr.Textbox(show_label=False, placeholder="What failed most today?", scale=4)
