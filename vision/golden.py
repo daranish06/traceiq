@@ -132,6 +132,23 @@ def changed_regions(mask: np.ndarray, min_area: int = 40) -> list[list[int]]:
     return out
 
 
+def build_golden(images: list[np.ndarray]) -> tuple[np.ndarray, int]:
+    """Rebuild a clean board from several photos of the same design whose defects are in different
+    places: align them all to the first one, then take the per-pixel median, which removes anything
+    present in fewer than half of the photos. Returns (golden image, number of photos used)."""
+    ref = images[0]
+    h, w = ref.shape[:2]
+    stack = [ref]
+    for im in images[1:]:
+        al = align(im, ref)
+        if al.ok:
+            stack.append(cv2.warpPerspective(im, al.H, (w, h), borderMode=cv2.BORDER_REPLICATE))
+    out = np.empty_like(ref)
+    for y in range(0, h, 128):  # in strips, to keep memory low
+        out[y:y + 128] = np.median(np.stack([s[y:y + 128] for s in stack]), axis=0).astype(np.uint8)
+    return out, len(stack)
+
+
 class GoldenCheck:
     """Holds one golden image; call with a test image and detections."""
 

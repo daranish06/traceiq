@@ -3,9 +3,14 @@
 Measure the golden-board check on PKU-Market-PCB: the same boards are scored twice,
 detector alone vs detector + golden filter, against ground truth.
 
-PKU ships a defect-free photo of each board design (PCB_USED/01.JPG ... 12.JPG). The test image
-"08_short_03....jpg" is compared with template 08.
+The clean ("golden") photo of each design is either rebuilt from the test photos themselves (per-pixel
+median of up to --build-n photos of that design; no labels or detections are used), or read from the
+original dataset's PCB_USED folder with --templates.
 
+PKU's defects were added digitally to photos of the same boards, so alignment is far easier than on a
+real bench. Treat this as a check that the method works, not as real-board accuracy.
+
+  python vision/eval_golden.py --images datasets/pku_board/test/images
   python vision/eval_golden.py --images datasets/pku_board/test/images --templates datasets/PCB_USED
 """
 import argparse, json, sys, time
@@ -47,7 +52,8 @@ def summary(tp, fp, fn, n):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", required=True)
-    ap.add_argument("--templates", required=True, help="folder with 01.JPG ... 12.JPG (PKU PCB_USED)")
+    ap.add_argument("--templates", default=None, help="folder with 01.JPG ... 12.JPG (default: rebuild them)")
+    ap.add_argument("--build-n", type=int, default=15, help="photos per design used to rebuild a golden image")
     ap.add_argument("--stage", type=int, choices=[1, 2], default=1)
     ap.add_argument("--iou", type=float, default=0.3)
     ap.add_argument("--limit", type=int, default=0)
@@ -58,20 +64,33 @@ def main():
     thr = json.loads(Path(thr_file).read_text()) if Path(thr_file).exists() else {}
     det = Detector(model, class_thresholds=thr, tile=STAGES[a.stage]["imgsz"], tiling=STAGES[a.stage]["tiling"])
     names = det.names
-    templates = {p.stem.split("_")[0].zfill(2): p for p in Path(a.templates).iterdir()
-                 if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}}
-    checks = {}
     out_dir = ROOT / "bench" / "golden_examples"; out_dir.mkdir(parents=True, exist_ok=True)
+    all_imgs = list_images(a.images)
+    templates = {}
+    if a.templates:
+        templates = {p.stem.split("_")[0].zfill(2): cv2.imread(str(p)) for p in list_images(a.templates)}
+    else:
+        groups = {}
+        for p in all_imgs:
+            groups.setdefault(p.name.split("_")[0].zfill(2), []).append(p)
+        for board, ps in sorted(groups.items()):
+            pick = ps[:: max(1, len(ps) // a.build_n)][: a.build_n]  # spread over the defect types
+            templates[board], used = G.build_golden([cv2.imread(str(p)) for p in pick])
+            cv2.imwrite(str(out_dir / f"golden_{board}.png"), templates[board])
+            print(f"golden {board}: rebuilt from {used} of {len(pick)} photos")
+            if used < 5:
+                print(f"  WARNING: too few photos aligned, golden {board} may still contain defects")
+    checks = {}
 
     base, gold = [Counter(), Counter(), Counter()], [Counter(), Counter(), Counter()]
     n = skipped = align_fail = saved = 0
     times = []
-    for ip in list_images(a.images)[: a.limit or None]:
+    for ip in all_imgs[: a.limit or None]:
         board = ip.name.split("_")[0].zfill(2)
         if board not in templates:
             skipped += 1; continue
         if board not in checks:
-            checks[board] = G.GoldenCheck(cv2.imread(str(templates[board])))
+            checks[board] = G.GoldenCheck(templates[board])
         img = cv2.imread(str(ip)); h, w = img.shape[:2]
         gts = []
         lp = label_path(ip)
@@ -91,7 +110,7 @@ def main():
         n += 1
         if saved < a.save and mask is not None and dropped:
             vis = img.copy(); vis[mask > 0] = (0, 0, 255)
-            for _, _, b in gts:
+            for _, b in gts:
                 cv2.rectangle(vis, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), (255, 0, 0), 3)
             for col, ds in (((0, 200, 0), kept), ((150, 150, 150), dropped)):
                 for _, _, b in ds:
