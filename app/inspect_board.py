@@ -215,7 +215,11 @@ def append_logs(insp: A.Inspection, timing: dict, out_dir: Path, image_path: str
         if new:
             w.writeheader()
         w.writerow(row)
-    with open(out_dir / "inspections.jsonl", "a") as f:
+    jl = out_dir / "inspections.jsonl"
+    torn = jl.exists() and jl.stat().st_size and not jl.read_bytes().endswith(b"\n")
+    with open(jl, "a") as f:
+        if torn:  # last line was cut off (power loss): do not glue this record onto it
+            f.write("\n")
         f.write(json.dumps({**asdict(insp), "defects": [asdict(d) for d in insp.defects],
                             "timing": timing, "image": image_path, "stage": stage}) + "\n")
 
