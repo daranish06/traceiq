@@ -224,7 +224,17 @@ def changed_boxes(diff: np.ndarray, limit: float, min_px: int = 5, join: int = 9
         v = diff[y:y + bh, x:x + bw][(lab[y:y + bh, x:x + bw] == i) & (hot[y:y + bh, x:x + bw] > 0)]
         if v.size >= min_px:
             out.append((float(np.partition(v, -min_px)[-min_px]), [int(x + r), int(y + r), int(x + bw - r), int(y + bh - r)]))
-    return sorted(out, reverse=True)
+    merged = []  # one place = one box: join boxes that overlap or sit inside each other
+    for sc, b in out:
+        hit = True
+        while hit:
+            hit = next((m for m in merged if b[0] <= m[1][2] and m[1][0] <= b[2] and b[1] <= m[1][3] and m[1][1] <= b[3]), None)
+            if hit:
+                merged.remove(hit)
+                sc = max(sc, hit[0])
+                b = [min(b[0], hit[1][0]), min(b[1], hit[1][1]), max(b[2], hit[1][2]), max(b[3], hit[1][3])]
+        merged.append((sc, b))
+    return sorted(merged, reverse=True)
 
 
 class GoldenCheck:

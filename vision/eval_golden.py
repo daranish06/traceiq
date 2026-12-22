@@ -95,6 +95,8 @@ def main():
     det = Detector(model, class_thresholds=thr, tile=STAGES[a.stage]["imgsz"], tiling=STAGES[a.stage]["tiling"])
     names = det.names
     out_dir = ROOT / "bench" / "golden_examples"; out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.*"):  # drawings from earlier runs must not be mistaken for board photos
+        old.unlink()
     pf = ROOT / "models" / "golden_params.json"
     params = json.loads(pf.read_text()) if pf.exists() else {}
     print("golden parameters:", params or f"defaults {G.DEFAULTS} (run vision/tune_golden.py first)")
@@ -140,7 +142,7 @@ def main():
             for col, ds in (((0, 200, 0), kept), ((150, 150, 150), dropped)):
                 for _, _, b in ds:
                     cv2.rectangle(vis, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), col, 2)
-            cv2.imwrite(str(out_dir / ip.name), vis); saved += 1
+            cv2.imwrite(str(out_dir / f"MARKED_{ip.name}"), vis); saved += 1
 
     sb, sg = summary(*base, n), summary(*gold, n)
     print(f"\n{n} boards ({skipped} without template, {align_fail} alignment failures -> filter skipped)")
