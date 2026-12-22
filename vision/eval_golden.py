@@ -49,6 +49,36 @@ def summary(tp, fp, fn, n):
             "false_alarms_per_board": round(F / n, 2) if n else 0}
 
 
+def board_id(p):
+    return p.name.split("_")[0].zfill(2)
+
+
+def read_gt(ip, h, w):
+    """Ground truth as [(class id, [x1, y1, x2, y2])] in pixels."""
+    lp, out = label_path(ip), []
+    for line in (lp.read_text().split("\n") if lp.exists() else []):
+        p = line.split()
+        if len(p) == 5:
+            c, x, y, bw, bh = int(p[0]), *map(float, p[1:])
+            out.append((c, [(x - bw / 2) * w, (y - bh / 2) * h, (x + bw / 2) * w, (y + bh / 2) * h]))
+    return out
+
+
+def build_templates(imgs, build_n, out_dir=None):
+    groups, templates = {}, {}
+    for p in imgs:
+        groups.setdefault(board_id(p), []).append(p)
+    for board, ps in sorted(groups.items()):
+        pick = ps[:: max(1, len(ps) // build_n)][:build_n]  # spread over the defect types
+        templates[board], used = G.build_golden([cv2.imread(str(p)) for p in pick])
+        if out_dir:
+            cv2.imwrite(str(out_dir / f"golden_{board}.png"), templates[board])
+        print(f"golden {board}: rebuilt from {used} of {len(pick)} photos", flush=True)
+        if used < 5:
+            print(f"  WARNING: too few photos aligned, golden {board} may still contain defects")
+    return templates
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", required=True)
@@ -65,51 +95,39 @@ def main():
     det = Detector(model, class_thresholds=thr, tile=STAGES[a.stage]["imgsz"], tiling=STAGES[a.stage]["tiling"])
     names = det.names
     out_dir = ROOT / "bench" / "golden_examples"; out_dir.mkdir(parents=True, exist_ok=True)
+    pf = ROOT / "models" / "golden_params.json"
+    params = json.loads(pf.read_text()) if pf.exists() else {}
+    print("golden parameters:", params or f"defaults {G.DEFAULTS} (run vision/tune_golden.py first)")
     all_imgs = list_images(a.images)
     templates = {}
     if a.templates:
         templates = {p.stem.split("_")[0].zfill(2): cv2.imread(str(p)) for p in list_images(a.templates)}
     else:
-        groups = {}
-        for p in all_imgs:
-            groups.setdefault(p.name.split("_")[0].zfill(2), []).append(p)
-        for board, ps in sorted(groups.items()):
-            pick = ps[:: max(1, len(ps) // a.build_n)][: a.build_n]  # spread over the defect types
-            templates[board], used = G.build_golden([cv2.imread(str(p)) for p in pick])
-            cv2.imwrite(str(out_dir / f"golden_{board}.png"), templates[board])
-            print(f"golden {board}: rebuilt from {used} of {len(pick)} photos")
-            if used < 5:
-                print(f"  WARNING: too few photos aligned, golden {board} may still contain defects")
+        templates = build_templates(all_imgs, a.build_n, out_dir)
     checks = {}
 
     base, gold = [Counter(), Counter(), Counter()], [Counter(), Counter(), Counter()]
     n = skipped = align_fail = saved = 0
     times = []
     for ip in all_imgs[: a.limit or None]:
-        board = ip.name.split("_")[0].zfill(2)
+        board = board_id(ip)
         if board not in templates:
             skipped += 1; continue
         if board not in checks:
-            checks[board] = G.GoldenCheck(templates[board])
+            checks[board] = G.GoldenCheck(templates[board], params)
         img = cv2.imread(str(ip)); h, w = img.shape[:2]
-        gts = []
-        lp = label_path(ip)
-        for line in (lp.read_text().split("\n") if lp.exists() else []):
-            p = line.split()
-            if len(p) == 5:
-                c, x, y, bw, bh = int(p[0]), *map(float, p[1:])
-                gts.append((names[c], [(x - bw / 2) * w, (y - bh / 2) * h, (x + bw / 2) * w, (y + bh / 2) * h]))
+        gts = [(names[c], b) for c, b in read_gt(ip, h, w)]
         dets, _ = det(img)
         t0 = time.perf_counter()
-        kept, dropped, mask, al = checks[board](img, dets)
+        kept, dropped, al = checks[board](img, dets)
         times.append((time.perf_counter() - t0) * 1e3)
         align_fail += not al.ok
         for acc, d in ((base, dets), (gold, kept)):
             for k, c in zip(range(3), score(d, gts, a.iou)):
                 acc[k].update(c)
         n += 1
-        if saved < a.save and mask is not None and dropped:
-            vis = img.copy(); vis[mask > 0] = (0, 0, 255)
+        if saved < a.save and dropped:
+            vis = img.copy()
             for _, b in gts:
                 cv2.rectangle(vis, (int(b[0]), int(b[1])), (int(b[2]), int(b[3])), (255, 0, 0), 3)
             for col, ds in (((0, 200, 0), kept), ((150, 150, 150), dropped)):

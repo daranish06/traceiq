@@ -3,10 +3,9 @@
 Golden-board check: compare a board under test with a known-good ("golden") photo of the same design.
 
   1. Align: ORB keypoints + RANSAC homography warp the golden photo onto the test photo.
-  2. Compare: per-pixel colour difference that tolerates 1-3 px of misalignment (the test pixel must
-     fall outside the local min..max range of the golden image) and global brightness changes.
-  3. Filter: a YOLO detection is kept only if enough pixels inside its box really differ from the
-     golden board. Detections on unchanged areas are dropped as false alarms.
+  2. Compare: each YOLO box is re-aligned locally (a few pixels), then compared in Lab colour.
+  3. Filter: a detection is kept only if its box really differs from the golden board. The limit is
+     set by vision/tune_golden.py so that nearly all known defects are kept.
 
 Used as a library by app/inspect_board.py and vision/eval_golden.py, or on its own:
   python vision/golden.py --golden good.jpg --test board.jpg --out diff.jpg
@@ -64,7 +63,8 @@ def align(golden: np.ndarray, test: np.ndarray, max_side: int = 1600, n_features
 
 def difference_mask(golden: np.ndarray, test: np.ndarray, H: np.ndarray, tol_px: int = 2,
                     thresh: int = 35, min_blob: int = 12, blur: int = 3) -> np.ndarray:
-    """uint8 mask (255 = differs from golden) in test-image coordinates."""
+    """uint8 mask (255 = differs from golden) in test-image coordinates. For viewing only: its edge
+    tolerance hides thin defects, so it is not used to accept or drop detections."""
     h, w = test.shape[:2]
     warped = cv2.warpPerspective(golden, H, (w, h), flags=cv2.INTER_LINEAR)
     valid = cv2.warpPerspective(np.full(golden.shape[:2], 255, np.uint8), H, (w, h), flags=cv2.INTER_NEAREST)
@@ -100,25 +100,52 @@ def difference_mask(golden: np.ndarray, test: np.ndarray, H: np.ndarray, tol_px:
     return mask
 
 
-def filter_detections(dets, mask: np.ndarray, margin: float = 0.15, min_px: int = 15,
-                      min_frac: float = 0.02):
-    """Split detections into (kept, dropped). dets: [(name, conf, [x1,y1,x2,y2]), ...] in test coords.
-    A detection is kept if the box (grown by `margin` of its size) holds at least `min_px` changed
-    pixels and at least `min_frac` of the box area is changed."""
-    h, w = mask.shape[:2]
-    integral = cv2.integral((mask > 0).astype(np.uint8))
-    kept, dropped = [], []
-    for d in dets:
-        x1, y1, x2, y2 = d[2]
-        mx, my = (x2 - x1) * margin, (y2 - y1) * margin
-        a, b = int(max(0, x1 - mx)), int(max(0, y1 - my))
-        c, e = int(min(w, x2 + mx + 1)), int(min(h, y2 + my + 1))
-        if c <= a or e <= b:
-            dropped.append(d); continue
-        changed = int(integral[e, c] - integral[b, c] - integral[e, a] + integral[b, a])
-        area = (c - a) * (e - b)
-        (kept if changed >= min_px and changed >= min_frac * area else dropped).append(d)
-    return kept, dropped
+DEFAULTS = {"tol": 1, "top": 20, "thresh": 25}   # replaced by vision/tune_golden.py -> models/golden_params.json
+
+
+def prepare(golden: np.ndarray, test: np.ndarray, H: np.ndarray):
+    """Golden warped onto the test photo, both in lightly blurred Lab with brightness matched, + valid mask."""
+    h, w = test.shape[:2]
+    warped = cv2.warpPerspective(golden, H, (w, h), flags=cv2.INTER_LINEAR)
+    valid = cv2.warpPerspective(np.full(golden.shape[:2], 255, np.uint8), H, (w, h), flags=cv2.INTER_NEAREST)
+    g = cv2.GaussianBlur(cv2.cvtColor(warped, cv2.COLOR_BGR2LAB), (3, 3), 0)
+    t = cv2.GaussianBlur(cv2.cvtColor(test, cv2.COLOR_BGR2LAB), (3, 3), 0)
+    (gm,), (gs,) = [v.ravel() for v in cv2.meanStdDev(g[..., 0], mask=valid)]
+    (tm,), (ts,) = [v.ravel() for v in cv2.meanStdDev(t[..., 0], mask=valid)]
+    k = (gs + 1e-3) / (ts + 1e-3)
+    t[..., 0] = cv2.LUT(t[..., 0], np.clip(np.arange(256) * k + gm - k * tm, 0, 255).astype(np.uint8))
+    return g, t, valid
+
+
+def box_score(g, t, valid, box, tol: int = 1, top: int = 20, search: int = 4, context: int = 20) -> float:
+    """How strongly this box differs from the golden board (0-255).
+
+    The patch around the box is first re-aligned to the golden by itself (best shift within +-search px),
+    so only a small edge tolerance `tol` is needed. A large tolerance would hide thin defects such as a
+    short between two close traces. Score = value of the `top`-th most different pixel in the box.
+    Returns 255 (= keep) where there is nothing to compare with."""
+    h, w = valid.shape
+    x1, y1, x2, y2 = int(box[0]) - 2, int(box[1]) - 2, int(np.ceil(box[2])) + 2, int(np.ceil(box[3])) + 2
+    X1, Y1, X2, Y2 = max(search, x1 - context), max(search, y1 - context), \
+        min(w - search, x2 + context), min(h - search, y2 + context)
+    x1, y1, x2, y2 = max(x1, X1), max(y1, Y1), min(x2, X2), min(y2, Y2)
+    if x2 - x1 < 3 or y2 - y1 < 3:
+        return 255.0
+    if cv2.countNonZero(valid[Y1 - search:Y2 + search, X1 - search:X2 + search]) < \
+            (Y2 - Y1 + 2 * search) * (X2 - X1 + 2 * search):
+        return 255.0
+    tp = t[Y1:Y2, X1:X2]
+    gp = g[Y1 - search:Y2 + search, X1 - search:X2 + search]
+    _, _, (dx, dy), _ = cv2.minMaxLoc(cv2.matchTemplate(gp, tp, cv2.TM_SQDIFF))
+    gp = gp[dy:dy + tp.shape[0], dx:dx + tp.shape[1]]
+    if tol:
+        k = np.ones((2 * tol + 1,) * 2, np.uint8)
+        d = cv2.max(cv2.subtract(tp, cv2.dilate(gp, k)), cv2.subtract(cv2.erode(gp, k), tp))
+    else:
+        d = cv2.absdiff(tp, gp)
+    d = d[y1 - Y1:y2 - Y1, x1 - X1:x2 - X1].max(axis=2).ravel()
+    n = min(top, d.size)
+    return float(np.partition(d, -n)[-n])
 
 
 def changed_regions(mask: np.ndarray, min_area: int = 40) -> list[list[int]]:
@@ -150,18 +177,22 @@ def build_golden(images: list[np.ndarray]) -> tuple[np.ndarray, int]:
 
 
 class GoldenCheck:
-    """Holds one golden image; call with a test image and detections."""
+    """Holds one golden image; call with a test image and detections [(name, conf, box), ...]."""
 
-    def __init__(self, golden: np.ndarray, **diff_kw):
-        self.golden, self.diff_kw = golden, diff_kw
+    def __init__(self, golden: np.ndarray, params: dict | None = None):
+        self.golden, self.p = golden, {**DEFAULTS, **(params or {})}
 
     def __call__(self, test: np.ndarray, dets):
+        """-> (kept, dropped, alignment). Every detection is kept if the boards cannot be lined up."""
         al = align(self.golden, test)
-        if not al.ok:  # never hide defects when we cannot line the boards up
-            return dets, [], None, al
-        mask = difference_mask(self.golden, test, al.H, **self.diff_kw)
-        kept, dropped = filter_detections(dets, mask)
-        return kept, dropped, mask, al
+        if not al.ok:
+            return dets, [], al
+        g, t, valid = prepare(self.golden, test, al.H)
+        kept, dropped = [], []
+        for d in dets:
+            changed = box_score(g, t, valid, d[2], self.p["tol"], self.p["top"]) >= self.p["thresh"]
+            (kept if changed else dropped).append(d)
+        return kept, dropped, al
 
 
 def main():
